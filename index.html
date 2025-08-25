@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Relatório Técnico – Integração SQL Server + Ignition</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Relatório Técnico – Integração SQL Server + Ignition</h1>
+<div class="meta">Versão completa – 2025-08-25 20:07</div>
+<div class="note">Este documento consolida tudo que foi implementado e validado: estrutura do banco, views, named queries de leitura e escrita, configuração de conexão e troubleshooting.</div>
+<h2>1) Banco de dados e Tabelas (OK)</h2><div class='code'><pre>
+<span class="c">-- Banco de dados e tabelas base</span>
+<span class="k">IF</span> DB_ID(<span class="s">'PlantaHistorico'</span>) IS <span class="k">NULL</span>
+<span class="k">BEGIN</span>
+  <span class="k">CREATE</span> DATABASE PlantaHistorico;
+<span class="k">END</span>
+<span class="k">GO</span>
+<span class="k">USE</span> PlantaHistorico;
+<span class="k">GO</span>
+
+<span class="k">CREATE</span> TABLE dbo.Assets (
+    asset_id     <span class="k">INT</span> <span class="k">IDENTITY</span>(<span class="n">1</span>,<span class="n">1</span>) <span class="k">PRIMARY</span> <span class="k">KEY</span>,
+    name         NVARCHAR(<span class="n">100</span>) <span class="k">NOT</span> <span class="k">NULL</span>,
+    type         VARCHAR(<span class="n">20</span>)   <span class="k">NOT</span> <span class="k">NULL</span>,
+    location     NVARCHAR(<span class="n">100</span>) <span class="k">NULL</span>,
+    created_utc  <span class="k">DATETIME2</span>(<span class="n">3</span>)  <span class="k">NOT</span> <span class="k">NULL</span> <span class="k">DEFAULT</span> <span class="f">SYSUTCDATETIME</span>()
+);
+
+<span class="k">CREATE</span> TABLE dbo.Tags (
+    tag_id       <span class="k">INT</span> <span class="k">IDENTITY</span>(<span class="n">1</span>,<span class="n">1</span>) <span class="k">PRIMARY</span> <span class="k">KEY</span>,
+    asset_id     <span class="k">INT</span>           <span class="k">NOT</span> <span class="k">NULL</span> <span class="k">FOREIGN</span> <span class="k">KEY</span> <span class="k">REFERENCES</span> dbo.Assets(asset_id),
+    name         NVARCHAR(<span class="n">100</span>) <span class="k">NOT</span> <span class="k">NULL</span>,
+    eng_unit     NVARCHAR(<span class="n">20</span>)  <span class="k">NULL</span>,
+    data_type    VARCHAR(<span class="n">10</span>)   <span class="k">NOT</span> <span class="k">NULL</span>,   <span class="c">-- <span class="s">'numeric'</span> | <span class="s">'bool'</span></span>
+    description  NVARCHAR(<span class="n">200</span>) <span class="k">NULL</span>,
+    UNIQUE (asset_id, name)
+);
+
+<span class="k">CREATE</span> TABLE dbo.MeasurementsNumeric (
+    id       <span class="k">BIGINT</span> <span class="k">IDENTITY</span>(<span class="n">1</span>,<span class="n">1</span>) <span class="k">PRIMARY</span> <span class="k">KEY</span>,
+    tag_id   <span class="k">INT</span>           <span class="k">NOT</span> <span class="k">NULL</span> <span class="k">FOREIGN</span> <span class="k">KEY</span> <span class="k">REFERENCES</span> dbo.Tags(tag_id),
+    ts_utc   <span class="k">DATETIME2</span>(<span class="n">3</span>)  <span class="k">NOT</span> <span class="k">NULL</span>,
+    value    <span class="k">DECIMAL</span>(<span class="n">18</span>,<span class="n">6</span>) <span class="k">NOT</span> <span class="k">NULL</span>
+);
+
+<span class="k">CREATE</span> TABLE dbo.MeasurementsBool (
+    id       <span class="k">BIGINT</span> <span class="k">IDENTITY</span>(<span class="n">1</span>,<span class="n">1</span>) <span class="k">PRIMARY</span> <span class="k">KEY</span>,
+    tag_id   <span class="k">INT</span>           <span class="k">NOT</span> <span class="k">NULL</span> <span class="k">FOREIGN</span> <span class="k">KEY</span> <span class="k">REFERENCES</span> dbo.Tags(tag_id),
+    ts_utc   <span class="k">DATETIME2</span>(<span class="n">3</span>)  <span class="k">NOT</span> <span class="k">NULL</span>,
+    value    <span class="k">BIT</span>           <span class="k">NOT</span> <span class="k">NULL</span>
+);</pre></div><h2>2) Seed inicial (Ativos e Tags)</h2><div class='code'><pre>
+<span class="c">-- Ativos iniciais (<span class="n">4</span> compressores + <span class="n">1</span> multimedidor)</span>
+<span class="k">INSERT</span> <span class="k">INTO</span> dbo.Assets (name, type, location) <span class="k">VALUES</span>
+  (<span class="s">'Compressor_01'</span>,<span class="s">'compressor'</span>,<span class="s">'Sala Compressores'</span>),
+  (<span class="s">'Compressor_02'</span>,<span class="s">'compressor'</span>,<span class="s">'Sala Compressores'</span>),
+  (<span class="s">'Compressor_03'</span>,<span class="s">'compressor'</span>,<span class="s">'Sala Compressores'</span>),
+  (<span class="s">'Compressor_04'</span>,<span class="s">'compressor'</span>,<span class="s">'Sala Compressores'</span>),
+  (<span class="s">'Multimedidor_01'</span>,<span class="s">'multimeter'</span>,<span class="s">'Entrada Geral'</span>);
+
+<span class="c">-- Tags por compressor (ex.: Compressor_01..<span class="n">04</span>)</span>
+<span class="c">--   status_running (bool), pressure_bar (bar), temp_c (°C), power_kw (kW), current_a (A)</span>
+<span class="c">-- Tags Multimedidor_01:</span>
+<span class="c">--   voltage_v (V), current_a (A), power_kw (kW), energy_kwh (kWh), power_factor (—), frequency_hz (Hz)</span>
+
+<span class="c">-- (<span class="k">As</span> inserções de Tags foram feitas garantindo UNIQUE(asset_id,name).)</span></pre></div><h2>3) Views criadas (v_LatestNumeric, v_LatestBool)</h2><div class='code'><pre>
+<span class="c">-- Últimos valores numéricos</span>
+<span class="k">CREATE</span> <span class="k">OR</span> <span class="k">ALTER</span> <span class="k">VIEW</span> dbo.v_LatestNumeric <span class="k">AS</span>
+<span class="k">SELECT</span> m.tag_id, a.name <span class="k">AS</span> asset_name, t.name <span class="k">AS</span> tag_name,
+       t.eng_unit, m.ts_utc, m.value
+<span class="k">FROM</span> dbo.MeasurementsNumeric m
+<span class="k">JOIN</span> dbo.Tags   t <span class="k">ON</span> t.tag_id   = m.tag_id
+<span class="k">JOIN</span> dbo.Assets a <span class="k">ON</span> a.asset_id = t.asset_id
+<span class="k">WHERE</span> m.ts_utc = (
+    <span class="k">SELECT</span> <span class="k">MAX</span>(m2.ts_utc) <span class="k">FROM</span> dbo.MeasurementsNumeric m2 <span class="k">WHERE</span> m2.tag_id = m.tag_id
+);
+
+<span class="c">-- Últimos valores booleanos (convertidos para <span class="k">decimal</span> p/ união com numéricos)</span>
+<span class="k">CREATE</span> <span class="k">OR</span> <span class="k">ALTER</span> <span class="k">VIEW</span> dbo.v_LatestBool <span class="k">AS</span>
+<span class="k">SELECT</span> m.tag_id, a.name <span class="k">AS</span> asset_name, t.name <span class="k">AS</span> tag_name,
+       <span class="k">NULL</span> <span class="k">AS</span> eng_unit, m.ts_utc, <span class="k">CAST</span>(m.value <span class="k">AS</span> <span class="k">DECIMAL</span>(<span class="n">18</span>,<span class="n">6</span>)) <span class="k">AS</span> value
+<span class="k">FROM</span> dbo.MeasurementsBool m
+<span class="k">JOIN</span> dbo.Tags   t <span class="k">ON</span> t.tag_id   = m.tag_id
+<span class="k">JOIN</span> dbo.Assets a <span class="k">ON</span> a.asset_id = t.asset_id
+<span class="k">WHERE</span> m.ts_utc = (
+    <span class="k">SELECT</span> <span class="k">MAX</span>(m2.ts_utc) <span class="k">FROM</span> dbo.MeasurementsBool m2 <span class="k">WHERE</span> m2.tag_id = m.tag_id
+);</pre></div><h2>4) Named Queries de Leitura</h2><div class='grid'><div class='code'><pre>
+<span class="c">-- Named Query: read/read_all_latest (<span class="k">SELECT</span>)</span>
+<span class="k">SELECT</span> * <span class="k">FROM</span> dbo.v_LatestNumeric
+<span class="k">UNION</span> <span class="k">ALL</span>
+<span class="k">SELECT</span> * <span class="k">FROM</span> dbo.v_LatestBool;</pre></div><div class='code'><pre>
+<span class="c">-- Named Query: read/read_by_asset (<span class="k">SELECT</span>) – parâmetro :asset_name (String)</span>
+<span class="k">SELECT</span> tag_id, asset_name, tag_name, eng_unit, ts_utc, value
+<span class="k">FROM</span> dbo.v_LatestNumeric
+<span class="k">WHERE</span> asset_name = :asset_name
+<span class="k">UNION</span> <span class="k">ALL</span>
+<span class="k">SELECT</span> tag_id, asset_name, tag_name, <span class="k">NULL</span> <span class="k">AS</span> eng_unit, ts_utc, <span class="k">CAST</span>(value <span class="k">AS</span> <span class="k">DECIMAL</span>(<span class="n">18</span>,<span class="n">6</span>)) <span class="k">AS</span> value
+<span class="k">FROM</span> dbo.v_LatestBool
+<span class="k">WHERE</span> asset_name = :asset_name
+<span class="k">ORDER</span> <span class="k">BY</span> tag_name;</pre></div></div><div class='grid'><div class='code'><pre>
+<span class="c">-- Named Query: read/read_by_tag (<span class="k">SELECT</span>) – parâmetro :tag_name (String)</span>
+<span class="k">SELECT</span> tag_id, asset_name, tag_name, eng_unit, ts_utc, value
+<span class="k">FROM</span> dbo.v_LatestNumeric
+<span class="k">WHERE</span> tag_name = :tag_name
+<span class="k">UNION</span> <span class="k">ALL</span>
+<span class="k">SELECT</span> tag_id, asset_name, tag_name, <span class="k">NULL</span> <span class="k">AS</span> eng_unit, ts_utc, <span class="k">CAST</span>(value <span class="k">AS</span> <span class="k">DECIMAL</span>(<span class="n">18</span>,<span class="n">6</span>)) <span class="k">AS</span> value
+<span class="k">FROM</span> dbo.v_LatestBool
+<span class="k">WHERE</span> tag_name = :tag_name
+<span class="k">ORDER</span> <span class="k">BY</span> asset_name, tag_name;</pre></div><div class='code'><pre>
+<span class="c">-- Named Query: read/read_range_numeric (<span class="k">SELECT</span>)</span>
+<span class="c">-- Parâmetros: :asset_name (String), :tag_name (String), :start_utc (DateTime), :end_utc (DateTime)</span>
+<span class="k">SELECT</span> mn.ts_utc, mn.value, a.name <span class="k">AS</span> asset_name, t.name <span class="k">AS</span> tag_name
+<span class="k">FROM</span> dbo.MeasurementsNumeric mn
+<span class="k">JOIN</span> dbo.Tags   t <span class="k">ON</span> t.tag_id   = mn.tag_id
+<span class="k">JOIN</span> dbo.Assets a <span class="k">ON</span> a.asset_id = t.asset_id
+<span class="k">WHERE</span> a.name = :asset_name
+  <span class="k">AND</span> t.name = :tag_name
+  <span class="k">AND</span> mn.ts_utc &gt;= :start_utc
+  <span class="k">AND</span> mn.ts_utc &lt;  :end_utc
+<span class="k">ORDER</span> <span class="k">BY</span> mn.ts_utc;</pre></div></div><div class='code'><pre>
+<span class="c">-- Named Query: read/read_range_bool (<span class="k">SELECT</span>)</span>
+<span class="c">-- Parâmetros: :asset_name (String), :tag_name (String), :start_utc (DateTime), :end_utc (DateTime)</span>
+<span class="k">SELECT</span> mb.ts_utc, <span class="k">CAST</span>(mb.value <span class="k">AS</span> <span class="k">INT</span>) <span class="k">AS</span> value, a.name <span class="k">AS</span> asset_name, t.name <span class="k">AS</span> tag_name
+<span class="k">FROM</span> dbo.MeasurementsBool mb
+<span class="k">JOIN</span> dbo.Tags   t <span class="k">ON</span> t.tag_id   = mb.tag_id
+<span class="k">JOIN</span> dbo.Assets a <span class="k">ON</span> a.asset_id = t.asset_id
+<span class="k">WHERE</span> a.name = :asset_name
+  <span class="k">AND</span> t.name = :tag_name
+  <span class="k">AND</span> mb.ts_utc &gt;= :start_utc
+  <span class="k">AND</span> mb.ts_utc &lt;  :end_utc
+<span class="k">ORDER</span> <span class="k">BY</span> mb.ts_utc;</pre></div><h2>5) Named Queries de Escrita</h2><div class='grid'><div class='code'><pre>
+<span class="c">-- Named Query: write/insert_numeric (<span class="k">INSERT</span>)</span>
+<span class="c">-- Parâmetros: :asset_name (String), :tag_name (String), :ts_utc (DateTime), :value (Float4)</span>
+<span class="k">INSERT</span> <span class="k">INTO</span> dbo.MeasurementsNumeric (tag_id, ts_utc, value)
+<span class="k">SELECT</span> t.tag_id, :ts_utc, :value
+<span class="k">FROM</span> dbo.Tags t
+<span class="k">JOIN</span> dbo.Assets a <span class="k">ON</span> a.asset_id = t.asset_id
+<span class="k">WHERE</span> a.name = :asset_name <span class="k">AND</span> t.name = :tag_name;</pre></div><div class='code'><pre>
+<span class="c">-- Named Query: write/insert_bool (<span class="k">INSERT</span>)</span>
+<span class="c">-- Parâmetros: :asset_name (String), :tag_name (String), :ts_utc (DateTime), :value (Boolean/<span class="k">Bit</span> - <span class="n">0</span> ou <span class="n">1</span>)</span>
+<span class="k">INSERT</span> <span class="k">INTO</span> dbo.MeasurementsBool (tag_id, ts_utc, value)
+<span class="k">SELECT</span> t.tag_id, :ts_utc, :value
+<span class="k">FROM</span> dbo.Tags t
+<span class="k">JOIN</span> dbo.Assets a <span class="k">ON</span> a.asset_id = t.asset_id
+<span class="k">WHERE</span> a.name = :asset_name <span class="k">AND</span> t.name = :tag_name;</pre></div></div><h2>6) Conexão no Ignition (Gateway)</h2><div class='code'><pre>
+JDBC Driver: Microsoft SQLServer
+Connect URL: jdbc:sqlserver://localhost:1434
+Extra Connection Properties: databaseName=PlantaHistorico;encrypt=false;trustServerCertificate=true
+Username: ignition_user
+
+Permissões do ignition_user em PlantaHistorico: db_datareader, db_datawriter
+Default database configurado: PlantaHistorico
+</pre></div><h2>7) Troubleshooting & Observações</h2><div class='code'><pre>
+• Porta: Confirmado SQL Server ouvindo em 1434 (Log do SQL e PowerShell: Get-NetTCPConnection -LocalPort 1434).
+• TCP/IP: Habilitado em SQL Server Configuration Manager. Em IPAll: TCP Dynamic Ports em branco e TCP Port 1434.
+• Firewall: Regra de entrada liberando TCP 1434.
+• Autenticação: SQL Server and Windows Authentication Mode (mixed).
+• Mensagens vistas e resolvidas durante setup:
+    - “certificate chain was issued by an authority that is not trusted”: uso de trustServerCertificate=true na URL.
+    - “Connection refused 1433”: servidor ouvindo em 1434 → ajustar URL/porta.
+• Validação no Ignition Gateway: Status “Valid” após credenciais corretas.
+</pre></div><hr/><div class='small'>Observação: para imprimir este relatório mantendo as cores, use Ctrl+P → Mais definições → habilite “Fundos (gráficos)”.</div></div></body></html>
